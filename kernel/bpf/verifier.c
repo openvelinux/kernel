@@ -13801,8 +13801,10 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 			if (BPF_CLASS(insn->code) == BPF_ALU64) {
 				if (insn->imm) {
 					mark_reg_unknown(env, regs, insn->dst_reg);
-					if (insn->imm == 1)
+					if (insn->imm == 1) {
 						dst_reg->type = PTR_TO_ARENA;
+						dst_reg->subreg_def = env->insn_idx + 1;
+					}
 				} else if (insn->off == 0) {
 					/* case: R1 = R2
 					 * copy register state to dest reg
@@ -19301,6 +19303,7 @@ static int do_misc_fixups(struct bpf_verifier_env *env)
 			    (((struct bpf_map *)prog->aux->arena)->map_flags & BPF_F_NO_USER_CONV)) {
 				insn->code = BPF_ALU | BPF_MOV | BPF_X;
 				insn->off = 0;
+				insn->imm = 0;
 			}
 			continue;
 		}
