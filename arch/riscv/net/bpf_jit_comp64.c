@@ -12,6 +12,7 @@
 #include <linux/stop_machine.h>
 #include <asm/patch.h>
 #include "bpf_jit.h"
+#include <asm/percpu.h>
 
 #define RV_FENTRY_NINSNS 2
 #define RV_FENTRY_NBYTES (RV_FENTRY_NINSNS * 4)
@@ -1083,6 +1084,21 @@ int bpf_jit_emit_insn(const struct bpf_insn *insn, struct rv_jit_context *ctx,
 	/* dst = src */
 	case BPF_ALU | BPF_MOV | BPF_X:
 	case BPF_ALU64 | BPF_MOV | BPF_X:
+		if (insn_is_mov_percpu_addr(insn)) {
+			if (rd != rs)
+				emit_mv(rd, rs, ctx);
+#ifdef CONFIG_SMP
+			emit_ld(RV_REG_T1, offsetof(struct thread_info, cpu), RV_REG_TP, ctx);
+			emit_slli(RV_REG_T1, RV_REG_T1, 3, ctx);
+			ret = emit_addr(RV_REG_T2, (u64)&__per_cpu_offset, extra_pass, ctx);
+			if (ret)
+				return ret;
+			emit_add(RV_REG_T1, RV_REG_T2, RV_REG_T1, ctx);
+			emit_ld(RV_REG_T1, 0, RV_REG_T1, ctx);
+			emit_add(rd, rd, RV_REG_T1, ctx);
+#endif
+			break;
+		}
 		if (imm == 1) {
 			/* Special mov32 for zext */
 			emit_zext_32(rd, ctx);
@@ -1865,6 +1881,11 @@ void bpf_jit_build_epilogue(struct rv_jit_context *ctx)
 }
 
 bool bpf_jit_supports_kfunc_call(void)
+{
+	return true;
+}
+
+bool bpf_jit_supports_percpu_insn(void)
 {
 	return true;
 }
