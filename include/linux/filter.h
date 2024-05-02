@@ -975,6 +975,7 @@ bool bpf_jit_supports_far_kfunc_call(void);
 bool bpf_jit_supports_ptr_xchg(void);
 bool bpf_jit_supports_arena(void);
 bool bpf_jit_supports_percpu_insn(void);
+bool bpf_jit_inlines_helper_call(s32 imm);
 bool bpf_helper_changes_pkt_data(enum bpf_func_id func_id);
 
 static inline bool bpf_dump_raw_ok(const struct cred *cred)

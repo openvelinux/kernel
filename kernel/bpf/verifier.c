@@ -19114,6 +19114,12 @@ static int fixup_call_args(struct bpf_verifier_env *env)
 		return -EINVAL;
 	}
 	for (i = 0; i < prog->len; i++, insn++) {
+		if (err && (insn_is_mov_percpu_addr(insn) ||
+			    (insn->code == (BPF_JMP | BPF_CALL) && !insn->src_reg &&
+			     bpf_jit_inlines_helper_call(insn->imm)))) {
+			verbose(env, "JIT-only instructions cannot fall back to the interpreter\n");
+			return err;
+		}
 		if (bpf_pseudo_func(insn)) {
 			/* When JIT fails the progs with callback calls
 			 * have to be rejected, since interpreter doesn't support them yet.
@@ -19432,6 +19438,10 @@ static int do_misc_fixups(struct bpf_verifier_env *env)
 			insn	  = new_prog->insnsi + i + delta;
 			continue;
 		}
+
+		if (prog->jit_requested && !bpf_prog_is_offloaded(prog->aux) &&
+		    bpf_jit_inlines_helper_call(insn->imm))
+			continue;
 
 		if (insn->imm == BPF_FUNC_get_route_realm)
 			prog->dst_needed = 1;
