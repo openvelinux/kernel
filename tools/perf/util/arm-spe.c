@@ -520,7 +520,7 @@ static void arm_spe__synth_data_source_common(const struct arm_spe_record *recor
 	}
 }
 
-static void arm_spe__synth_data_source_generic(const struct arm_spe_record *record,
+static void arm_spe__synth_memory_level(const struct arm_spe_record *record,
 					       union perf_mem_data_src *data_src)
 {
 	if (record->type & (ARM_SPE_LLC_ACCESS | ARM_SPE_LLC_MISS)) {
@@ -548,7 +548,7 @@ static void arm_spe__synth_data_source_hisi_hip(const struct arm_spe_record *rec
 {
 	/* Use common synthesis method to handle store operations */
 	if (record->op & ARM_SPE_OP_ST) {
-		arm_spe__synth_data_source_generic(record, data_src);
+		arm_spe__synth_memory_level(record, data_src);
 		return;
 	}
 
@@ -655,7 +655,7 @@ static u64 arm_spe__synth_data_source(const struct arm_spe_record *record, u64 m
 	else if (is_hisilicon)
 		arm_spe__synth_data_source_hisi_hip(record, &data_src);
 	else
-		arm_spe__synth_data_source_generic(record, &data_src);
+		arm_spe__synth_memory_level(record, &data_src);
 
 	if (record->type & (ARM_SPE_TLB_ACCESS | ARM_SPE_TLB_MISS)) {
 		data_src.mem_dtlb = PERF_MEM_TLB_WK;
