@@ -255,6 +255,7 @@ static int arm_spe_recording_options(struct auxtrace_record *itr,
 	struct perf_pmu *arm_spe_pmu = sper->arm_spe_pmu;
 	struct evsel *evsel, *arm_spe_evsel = NULL;
 	struct perf_cpu_map *cpus = evlist->core.user_requested_cpus;
+	bool discard = false;
 	int err;
 
 	sper->evlist = evlist;
@@ -274,6 +275,12 @@ static int arm_spe_recording_options(struct auxtrace_record *itr,
 		return 0;
 
 	arm_spe_setup_evsel(arm_spe_evsel, cpus);
+	if (arm_spe_evsel->core.attr.config &
+	    perf_pmu__format_bits(arm_spe_pmu, "discard"))
+		discard = true;
+
+	if (discard)
+		return 0;
 
 	err = arm_spe_setup_aux_buffer(opts);
 	if (err)
