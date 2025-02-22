@@ -1207,6 +1207,16 @@ static u64 mpam_msmon_overflow_val(enum mpam_device_features type,
 	return overflow_val;
 }
 
+static const struct midr_range mbwu_flowrate_list[] = {
+	MIDR_ALL_VERSIONS(MIDR_HISI_TSV110),
+	MIDR_ALL_VERSIONS(MIDR_HISI_LINXICORE9100),
+	{ /* sentinel */ }
+};
+
+/*
+ * This function might be called via smp_call_function_any(), so propagate
+ * errors inside the arg struct.
+ */
 static void __ris_msmon_read(void *arg)
 {
 	u64 now;
@@ -1313,6 +1323,19 @@ static void __ris_msmon_read(void *arg)
 			break;
 
 		mbwu_state = &ris->mbwu_state[ctx->mon];
+
+		/*
+		 * Following the definition of the DDI0598 version, the value
+		 * field of MPAM Memory Bandwidth Usage Monitor Register
+		 * indicates the memory bandwidth usage in bytes per second,
+		 * instead of the scaled count of bytes transferred since the
+		 * monitor was last reset in the latest version (DDI0598D_b).
+		 * Such a value cannot overflow, so skip the overflow
+		 * correction.
+		 */
+		if (ris->vmsc->comp->class->type == MPAM_CLASS_MEMORY &&
+		    is_midr_in_range_list(read_cpuid_id(), mbwu_flowrate_list))
+			break;
 
 		if (overflow)
 			mbwu_state->correction += mpam_msmon_overflow_val(m->type, msc);
