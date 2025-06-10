@@ -1207,12 +1207,6 @@ static u64 mpam_msmon_overflow_val(enum mpam_device_features type,
 	return overflow_val;
 }
 
-static const struct midr_range mbwu_flowrate_list[] = {
-	MIDR_ALL_VERSIONS(MIDR_HISI_TSV110),
-	MIDR_ALL_VERSIONS(MIDR_HISI_LINXICORE9100),
-	{ /* sentinel */ }
-};
-
 /*
  * This function might be called via smp_call_function_any(), so propagate
  * errors inside the arg struct.
@@ -1334,7 +1328,7 @@ static void __ris_msmon_read(void *arg)
 		 * correction.
 		 */
 		if (ris->vmsc->comp->class->type == MPAM_CLASS_MEMORY &&
-		    is_midr_in_range_list(read_cpuid_id(), mbwu_flowrate_list))
+		    read_cpuid_implementor() == ARM_CPU_IMP_HISI)
 			break;
 
 		if (overflow)
