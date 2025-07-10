@@ -1207,6 +1207,14 @@ static u64 mpam_msmon_overflow_val(enum mpam_device_features type,
 	return overflow_val;
 }
 
+static bool mpam_ris_has_nrdy_bit(struct mpam_msc_ris *ris)
+{
+	if (ris->vmsc->comp->class->type == MPAM_CLASS_MEMORY)
+		return read_cpuid_implementor() != ARM_CPU_IMP_HISI;
+
+	return true;
+}
+
 /*
  * This function might be called via smp_call_function_any(), so propagate
  * errors inside the arg struct.
@@ -1312,6 +1320,9 @@ static void __ris_msmon_read(void *arg)
 
 		if (mpam_has_quirk(T241_MBW_COUNTER_SCALE_64, msc))
 			now *= 64;
+
+		if (config_mismatch && !mpam_ris_has_nrdy_bit(ris))
+			nrdy = true;
 
 		if (nrdy)
 			break;
