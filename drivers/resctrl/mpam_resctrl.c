@@ -18,6 +18,7 @@
 #include <linux/types.h>
 #include <linux/wait.h>
 
+#include <asm/cputype.h>
 #include <asm/mpam.h>
 
 #include "mpam_internal.h"
@@ -767,10 +768,28 @@ static u32 mbw_max_to_percent(u16 mbw_max, struct mpam_props *cprops)
 	return __mbw_max_to_percent(mbw_max, cprops->bwa_wd);
 }
 
-/* CMAX/CMIN use the same fixed-point format, but cmax_wd bits wide */
-static u32 ca_max_to_percent(u16 ca_max, struct mpam_props *cprops)
+/*
+ * On these HiSi platforms the usable CMAX/CMIN range is limited by the
+ * number of cache portions rather than by the width of the fixed-point
+ * field, so the percentage has to be computed against that maximum.
+ */
+static u32 ca_max_to_percent(u16 ca_max, struct mpam_props *cprops, u8 level)
 {
-	return __mbw_max_to_percent(ca_max, cprops->cmax_wd);
+	u32 valid_max;
+
+	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
+		return __mbw_max_to_percent(ca_max, cprops->cmax_wd);
+
+	valid_max = mpam_cpbm_wd_hisi_workaround(cprops->cpbm_wd,
+						 mpam_feat_cmax_cmax, level);
+	if (!valid_max)
+		return __mbw_max_to_percent(ca_max, cprops->cmax_wd);
+
+	ca_max >>= 16 - cprops->cmax_wd;
+	if (ca_max >= valid_max)
+		return MAX_MBA_BW;
+
+	return (ca_max * MAX_MBA_BW + valid_max / 2) / valid_max;
 }
 
 /*
@@ -801,9 +820,22 @@ static u16 percent_to_mbw_max(u8 pc, struct mpam_props *cprops)
 }
 
 /* CMAX/CMIN use the same fixed-point format, but cmax_wd bits wide */
-static u16 percent_to_ca_max(u8 pc, struct mpam_props *cprops)
+static u16 percent_to_ca_max(u8 pc, struct mpam_props *cprops, u8 level)
 {
-	return __percent_to_mbw_max(pc, cprops->cmax_wd);
+	u32 valid_max;
+
+	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
+		return __percent_to_mbw_max(pc, cprops->cmax_wd);
+
+	valid_max = mpam_cpbm_wd_hisi_workaround(cprops->cpbm_wd,
+						 mpam_feat_cmax_cmax, level);
+	if (!valid_max)
+		return __percent_to_mbw_max(pc, cprops->cmax_wd);
+
+	if (pc >= MAX_MBA_BW)
+		return valid_max << (16 - cprops->cmax_wd);
+
+	return ((pc * valid_max + 50) / 100) << (16 - cprops->cmax_wd);
 }
 
 static u32 get_mba_min(struct mpam_props *cprops)
@@ -1322,6 +1354,28 @@ void resctrl_arch_config_cntr(struct rdt_resource *r, struct rdt_l3_mon_domain *
 	resctrl_arch_reset_cntr(r, d, closid, rmid, cntr_id, QOS_L3_MBM_TOTAL_EVENT_ID);
 }
 
+/*
+ * The L3 CMAX/CMIN controls on these HiSi platforms only accept values that
+ * correspond to a cache portion, so the usable percentage granularity is the
+ * number of portions rather than the fixed-point fraction resolution.
+ */
+static void mpam_llc_gran_hisi_workaround(struct rdt_resource *r)
+{
+	unsigned int cbm_len;
+
+	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
+		return;
+
+	if (r->rid != RDT_RESOURCE_L3_MAX && r->rid != RDT_RESOURCE_L3_MIN)
+		return;
+
+	cbm_len = resctrl_arch_get_resource(RDT_RESOURCE_L3)->cache.cbm_len;
+	if (!cbm_len)
+		return;
+
+	r->membw.bw_gran = max(100 / cbm_len, 1);
+}
+
 static int mpam_resctrl_control_init(struct mpam_resctrl_res *res)
 {
 	struct mpam_class *class = res->class;
@@ -1386,6 +1440,7 @@ static int mpam_resctrl_control_init(struct mpam_resctrl_res *res)
 		 * converted with round-to-nearest anyway.
 		 */
 		r->membw.bw_gran = 1;
+		mpam_llc_gran_hisi_workaround(r);
 
 		r->name = (r->rid == RDT_RESOURCE_L2_MAX) ? "L2MAX" : "L3MAX";
 		r->alloc_capable = true;
@@ -1401,6 +1456,7 @@ static int mpam_resctrl_control_init(struct mpam_resctrl_res *res)
 		r->membw.min_bw = 0;
 		r->membw.max_bw = MAX_MBA_BW;
 		r->membw.bw_gran = 1;
+		mpam_llc_gran_hisi_workaround(r);
 
 		r->name = (r->rid == RDT_RESOURCE_L2_MIN) ? "L2MIN" : "L3MIN";
 		r->alloc_capable = true;
@@ -1672,9 +1728,9 @@ u32 resctrl_arch_get_config(struct rdt_resource *r, struct rdt_ctrl_domain *d,
 	case mpam_feat_cpor_part:
 		return cfg->cpbm;
 	case mpam_feat_cmax_cmax:
-		return ca_max_to_percent(cfg->cmax, cprops);
+		return ca_max_to_percent(cfg->cmax, cprops, res->class->level);
 	case mpam_feat_cmax_cmin:
-		return ca_max_to_percent(cfg->cmin, cprops);
+		return ca_max_to_percent(cfg->cmin, cprops, res->class->level);
 	case mpam_feat_intpri_part:
 		return cfg->intpri;
 	case mpam_feat_mbw_min:
@@ -1765,12 +1821,12 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_ctrl_domain *d,
 		break;
 	case RDT_RESOURCE_L3_MAX:
 	case RDT_RESOURCE_L2_MAX:
-		cfg.cmax = percent_to_ca_max(cfg_val, cprops);
+		cfg.cmax = percent_to_ca_max(cfg_val, cprops, res->class->level);
 		mpam_set_feature(mpam_feat_cmax_cmax, &cfg);
 		break;
 	case RDT_RESOURCE_L3_MIN:
 	case RDT_RESOURCE_L2_MIN:
-		cfg.cmin = percent_to_ca_max(cfg_val, cprops);
+		cfg.cmin = percent_to_ca_max(cfg_val, cprops, res->class->level);
 		mpam_set_feature(mpam_feat_cmax_cmin, &cfg);
 		break;
 	case RDT_RESOURCE_L3_PRI:
