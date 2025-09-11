@@ -1207,6 +1207,23 @@ static u64 mpam_msmon_overflow_val(enum mpam_device_features type,
 	return overflow_val;
 }
 
+static u64 mpam_csu_hisi_need_halved(struct mpam_msc_ris *ris, u64 now)
+{
+	static const struct midr_range cpus[] = {
+		MIDR_ALL_VERSIONS(MIDR_HISI_HIP12),
+		{ /* sentinel */ }
+	};
+
+	if (!is_midr_in_range_list(read_cpuid_id(), cpus))
+		return now;
+
+	if (ris->vmsc->comp->class->type != MPAM_CLASS_CACHE ||
+	    ris->vmsc->comp->class->level != 3)
+		return now;
+
+	return now >> 1;
+}
+
 static bool mpam_ris_has_nrdy_bit(struct mpam_msc_ris *ris)
 {
 	if (ris->vmsc->comp->class->type == MPAM_CLASS_MEMORY)
@@ -1296,6 +1313,7 @@ static void __ris_msmon_read(void *arg)
 		now = mpam_read_monsel_reg(msc, CSU);
 		nrdy = now & MSMON___NRDY;
 		now = FIELD_GET(MSMON___VALUE, now);
+		now = mpam_csu_hisi_need_halved(ris, now);
 
 		if (mpam_has_quirk(IGNORE_CSU_NRDY, msc) && m->waited_timeout)
 			nrdy = false;
