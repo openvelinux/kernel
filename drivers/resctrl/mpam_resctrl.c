@@ -789,7 +789,7 @@ static u32 ca_max_to_percent(u16 ca_max, struct mpam_props *cprops, u8 level)
 	if (ca_max >= valid_max)
 		return MAX_MBA_BW;
 
-	return (ca_max * MAX_MBA_BW + valid_max / 2) / valid_max;
+	return (ca_max * MAX_MBA_BW) / valid_max;
 }
 
 /*
@@ -835,7 +835,7 @@ static u16 percent_to_ca_max(u8 pc, struct mpam_props *cprops, u8 level)
 	if (pc >= MAX_MBA_BW)
 		return valid_max << (16 - cprops->cmax_wd);
 
-	return ((pc * valid_max + 50) / 100) << (16 - cprops->cmax_wd);
+	return DIV_ROUND_UP(pc * valid_max, 100) << (16 - cprops->cmax_wd);
 }
 
 static u32 get_mba_min(struct mpam_props *cprops)
