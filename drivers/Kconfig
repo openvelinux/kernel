@@ -245,4 +245,6 @@ source "drivers/cdx/Kconfig"
 
 source "drivers/bytedance/Kconfig"
 
+source "drivers/resctrl/Kconfig"
+
 endmenu
