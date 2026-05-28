@@ -49,6 +49,8 @@ struct bpf_arena {
 	struct maple_tree mt;
 	struct list_head vma_list;
 	struct mutex lock;
+	struct mutex zap_mutex;
+	u64 zap_gen;
 };
 
 u64 bpf_arena_get_kern_vm_start(struct bpf_arena *arena)
@@ -135,6 +137,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 	bpf_map_init_from_attr(&arena->map, attr);
 	mt_init_flags(&arena->mt, MT_FLAGS_ALLOC_RANGE);
 	mutex_init(&arena->lock);
+	mutex_init(&arena->zap_mutex);
 
 	return &arena->map;
 err:
@@ -214,6 +217,7 @@ struct vma_list {
 	struct vm_area_struct *vma;
 	struct list_head head;
 	refcount_t mmap_count;
+	u64 zap_gen;
 };
 
 static int remember_vma(struct bpf_arena *arena, struct vm_area_struct *vma)
@@ -226,6 +230,7 @@ static int remember_vma(struct bpf_arena *arena, struct vm_area_struct *vma)
 	refcount_set(&vml->mmap_count, 1);
 	vma->vm_private_data = vml;
 	vml->vma = vma;
+	vml->zap_gen = 0;
 	list_add(&vml->head, &arena->vma_list);
 	return 0;
 }
@@ -280,6 +285,9 @@ static vm_fault_t arena_fault_get_page(struct vm_fault *vmf, struct bpf_arena *a
 	if (arena->map.map_flags & BPF_F_SEGV_ON_FAULT)
 		/* User space requested to segfault when page is not allocated by bpf prog */
 		return VM_FAULT_SIGSEGV;
+
+	if (mtree_load(&arena->mt, vmf->pgoff))
+		return VM_FAULT_SIGBUS; /* Reserved by an in-progress free. */
 
 	ret = mtree_insert(&arena->mt, vmf->pgoff, MT_ENTRY, GFP_KERNEL);
 	if (ret)
@@ -525,19 +533,54 @@ out_free_pages:
  */
 static void zap_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
 {
+	unsigned long size = (unsigned long)page_cnt << PAGE_SHIFT;
+	struct vm_area_struct *vma;
+	struct mm_struct *mm;
 	struct vma_list *vml;
+	unsigned long start;
+	u64 gen;
 
-	list_for_each_entry(vml, &arena->vma_list, head)
-		zap_page_range_single(vml->vma, uaddr,
-				      PAGE_SIZE * page_cnt, NULL);
+	lockdep_assert_held(&arena->zap_mutex);
+	mutex_lock(&arena->lock);
+	gen = ++arena->zap_gen;
+	for (;;) {
+		mm = NULL;
+		list_for_each_entry(vml, &arena->vma_list, head) {
+			if (vml->zap_gen == gen)
+				continue;
+			vml->zap_gen = gen;
+			if (!mmget_not_zero(vml->vma->vm_mm))
+				continue;
+			mm = vml->vma->vm_mm;
+			start = vml->vma->vm_start;
+			break;
+		}
+		if (!mm)
+			break;
+		mutex_unlock(&arena->lock);
+
+		/* Close takes the mmap lock before arena->lock. Re-resolve the
+		 * VMA rather than carrying its pointer across the lock drop.
+		 */
+		mmap_read_lock(mm);
+		vma = find_vma(mm, start);
+		if (vma && vma->vm_start == start && vma->vm_ops == &arena_vm_ops &&
+		    vma->vm_file && vma->vm_file->private_data == &arena->map &&
+		    uaddr >= start && uaddr + size <= vma->vm_end)
+			zap_page_range_single(vma, uaddr, size, NULL);
+		mmap_read_unlock(mm);
+		mmput(mm);
+		mutex_lock(&arena->lock);
+	}
+	mutex_unlock(&arena->lock);
 }
 
 static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
 {
 	u64 user_vm_start = READ_ONCE(arena->user_vm_start);
 	u64 full_uaddr, uaddr_end;
-	long kaddr, pgoff, i;
-	struct page *page;
+	long kaddr, pgoff, left;
+	struct page *pages[16];
 
 	/* only aligned lower 32-bit are relevant */
 	uaddr = (u32)uaddr;
@@ -551,26 +594,48 @@ static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
 
 	page_cnt = (uaddr_end - full_uaddr) >> PAGE_SHIFT;
 
-	guard(mutex)(&arena->lock);
-
+	guard(mutex)(&arena->zap_mutex);
 	pgoff = compute_pgoff(arena, uaddr);
-	/* clear range */
-	mtree_store_range(&arena->mt, pgoff, pgoff + page_cnt - 1, NULL, GFP_KERNEL);
-
-	if (page_cnt > 1)
-		/* bulk zap if multiple pages being freed */
-		zap_pages(arena, full_uaddr, page_cnt);
-
-	kaddr = bpf_arena_get_kern_vm_start(arena) + uaddr;
-	for (i = 0; i < page_cnt; i++, kaddr += PAGE_SIZE, full_uaddr += PAGE_SIZE) {
-		page = vmalloc_to_page((void *)kaddr);
-		if (!page)
-			continue;
-		if (page_cnt == 1 && page_mapped(page)) /* mapped by some user process */
-			zap_pages(arena, full_uaddr, 1);
-		vm_area_unmap_pages(arena->kern_vm, kaddr, kaddr + PAGE_SIZE);
-		__free_page(page);
+	/* Keep holes reserved too: neither fault nor alloc may repopulate
+	 * the span while old user PTEs are being removed. Free is sleepable
+	 * and has no error return to report a failed maple-node allocation.
+	 */
+	mutex_lock(&arena->lock);
+	if (WARN_ON_ONCE(mtree_store_range(&arena->mt, pgoff, pgoff + page_cnt - 1,
+					   MT_ENTRY, GFP_KERNEL | __GFP_NOFAIL))) {
+		mutex_unlock(&arena->lock);
+		return;
 	}
+	mutex_unlock(&arena->lock);
+	kaddr = bpf_arena_get_kern_vm_start(arena) + uaddr;
+	for (left = page_cnt; left; ) {
+		int i, n = min_t(long, left, ARRAY_SIZE(pages));
+
+		mutex_lock(&arena->lock);
+		for (i = 0; i < n; i++, kaddr += PAGE_SIZE) {
+			pages[i] = vmalloc_to_page((void *)kaddr);
+			if (pages[i])
+				vm_area_unmap_pages(arena->kern_vm, kaddr, kaddr + PAGE_SIZE);
+		}
+		mutex_unlock(&arena->lock);
+		for (i = 0; i < n; i++) {
+			if (!pages[i])
+				continue;
+			/* Drain faults which validated before the kernel unmap.
+			 * Existing user mappings still own their page references.
+			 */
+			lock_page(pages[i]);
+			unlock_page(pages[i]);
+			put_page(pages[i]);
+		}
+		left -= n;
+		cond_resched();
+	}
+	zap_pages(arena, full_uaddr, page_cnt);
+	mutex_lock(&arena->lock);
+	WARN_ON_ONCE(mtree_store_range(&arena->mt, pgoff, pgoff + page_cnt - 1,
+				       NULL, GFP_KERNEL | __GFP_NOFAIL));
+	mutex_unlock(&arena->lock);
 }
 
 __bpf_kfunc_start_defs();
