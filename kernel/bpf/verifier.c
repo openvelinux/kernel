@@ -19103,7 +19103,7 @@ static int fixup_call_args(struct bpf_verifier_env *env)
 		err = jit_subprogs(env);
 		if (err == 0)
 			return 0;
-		if (err == -EFAULT)
+		if (err == -EFAULT || env->prog->aux->arena)
 			return err;
 	}
 #ifndef CONFIG_BPF_JIT_ALWAYS_ON
