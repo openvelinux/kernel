@@ -13634,15 +13634,30 @@ static int adjust_reg_min_max_vals(struct bpf_verifier_env *env,
 
 		dst_reg->subreg_def = env->insn_idx + 1;
 
-		if (BPF_CLASS(insn->code) == BPF_ALU64)
+		if (BPF_CLASS(insn->code) == BPF_ALU64) {
+			if (aux->prevent_zext) {
+				verbose(env, "same insn cannot be used with and without arena pointer\n");
+				return -EINVAL;
+			}
 			/*
 			 * 32-bit operations zero upper bits automatically.
 			 * 64-bit operations need to be converted to 32.
 			 */
 			aux->needs_zext = true;
+		}
 
 		/* Any arithmetic operations are allowed on arena pointers */
 		return 0;
+	}
+
+	if (env->prog->aux->arena && BPF_CLASS(insn->code) == BPF_ALU64) {
+		struct bpf_insn_aux_data *aux = cur_aux(env);
+
+		if (aux->needs_zext) {
+			verbose(env, "same insn cannot be used with and without arena pointer\n");
+			return -EINVAL;
+		}
+		aux->prevent_zext = true;
 	}
 
 	if (dst_reg->type != SCALAR_VALUE)
