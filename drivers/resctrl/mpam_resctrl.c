@@ -932,6 +932,58 @@ static bool traffic_matches_l3(struct mpam_class *class)
 	return true;
 }
 
+/*
+ * Test if the provided class is the same shape as the NUMA nodes: every
+ * component's affinity mask is exactly one node's CPUs, and the
+ * components together cover all the CPUs.
+ *
+ * Memory-side controls sit at the memory controllers, where the natural
+ * scope is the node, however many L3s the node may have. x86's MBA has
+ * the same scoping, while its MBM monitors are L3-scoped.
+ *
+ * Several components may cover the same node, e.g. one per memory
+ * controller: like the L3-shaped case, they share the node's domain.
+ */
+static bool topology_matches_node(struct mpam_class *victim)
+{
+	int cpu;
+	struct mpam_component *victim_iter;
+
+	lockdep_assert_cpus_held();
+
+	cpumask_var_t __free(free_cpumask_var) tmp_cpumask = CPUMASK_VAR_NULL;
+	if (!alloc_cpumask_var(&tmp_cpumask, GFP_KERNEL))
+		return false;
+
+	guard(srcu)(&mpam_srcu);
+	list_for_each_entry_srcu(victim_iter, &victim->components, class_list,
+				 srcu_read_lock_held(&mpam_srcu)) {
+		if (cpumask_empty(&victim_iter->affinity)) {
+			pr_debug("class %u has CPU-less component %u\n",
+				 victim->level, victim_iter->comp_id);
+			return false;
+		}
+
+		cpu = cpumask_any(&victim_iter->affinity);
+
+		if (!cpumask_equal(&victim_iter->affinity,
+				   cpumask_of_node(cpu_to_node(cpu)))) {
+			pr_debug("class %u component %u is not node shaped\n",
+				 victim->level, victim_iter->comp_id);
+			return false;
+		}
+
+		cpumask_or(tmp_cpumask, tmp_cpumask, &victim_iter->affinity);
+	}
+
+	if (!cpumask_equal(tmp_cpumask, cpu_possible_mask)) {
+		pr_debug("class %u does not cover all CPUs\n", victim->level);
+		return false;
+	}
+
+	return true;
+}
+
 /* Test whether we can export MPAM_CLASS_CACHE:{2,3}? */
 static void mpam_resctrl_pick_caches(void)
 {
@@ -1001,16 +1053,31 @@ static void mpam_resctrl_pick_mba(void)
 			continue;
 		}
 
-		if (!topology_matches_l3(class)) {
-			pr_debug("class %u topology doesn't match L3\n",
-				 class->level);
-			continue;
-		}
+		if (class->type == MPAM_CLASS_MEMORY) {
+			/*
+			 * Memory-side controls are meaningfully scoped per
+			 * node however many L3s the node has - the counters
+			 * at the memory controllers see the whole node's
+			 * traffic. Only the shape has to match: one
+			 * component per node, covering all the CPUs.
+			 */
+			if (!topology_matches_node(class)) {
+				pr_debug("class %u topology doesn't match the NUMA nodes\n",
+					 class->level);
+				continue;
+			}
+		} else {
+			if (!topology_matches_l3(class)) {
+				pr_debug("class %u topology doesn't match L3\n",
+					 class->level);
+				continue;
+			}
 
-		if (!traffic_matches_l3(class)) {
-			pr_debug("class %u traffic doesn't match L3 egress\n",
-				 class->level);
-			continue;
+			if (!traffic_matches_l3(class)) {
+				pr_debug("class %u traffic doesn't match L3 egress\n",
+					 class->level);
+				continue;
+			}
 		}
 
 		/*
@@ -1136,9 +1203,11 @@ static void mpam_resctrl_pick_counters(void)
 		}
 
 		if (class_has_usable_mbwu(class) &&
-		    topology_matches_l3(class) &&
-		    traffic_matches_l3(class)) {
-			pr_debug("class %u has usable MBWU, and matches L3 topology and traffic\n",
+		    ((class->type == MPAM_CLASS_MEMORY &&
+		      topology_matches_node(class)) ||
+		     (topology_matches_l3(class) &&
+		      traffic_matches_l3(class)))) {
+			pr_debug("class %u has usable MBWU, and matches the L3 or node topology\n",
 				 class->level);
 
 			/*
@@ -1149,6 +1218,12 @@ static void mpam_resctrl_pick_counters(void)
 			 * calculate mbm_local except when we only have one L3
 			 * and it's equivalent to mbm_total and so always use
 			 * mbm_total.
+			 *
+			 * A node-shaped memory class exports node-scoped
+			 * counters: with several L3s in the node, the
+			 * mbm_total_bytes of every L3 of the node reports
+			 * the node total, matching what the MBA controls of
+			 * the node act on.
 			 */
 			counter_update_class(QOS_L3_MBM_TOTAL_EVENT_ID, class);
 		}
@@ -1269,6 +1344,11 @@ static int mpam_resctrl_pick_domain_id(int cpu, struct mpam_component *comp)
 			return comp->comp_id;
 
 		return id;
+	}
+
+	if (class->type == MPAM_CLASS_MEMORY && topology_matches_node(class)) {
+		/* Node-scoped controls: use the NUMA node id */
+		return cpu_to_node(cpu);
 	}
 
 	/* Otherwise, expose the ID used by the firmware table code. */
@@ -1550,14 +1630,14 @@ void resctrl_arch_reset_all_ctrls(struct rdt_resource *r)
 	mpam_reset_class_locked(res->class);
 }
 
-static void mpam_resctrl_domain_hdr_init(int cpu, struct mpam_component *comp,
+static void mpam_resctrl_domain_hdr_init(int cpu, int id,
 					 enum resctrl_res_level rid,
 					 struct rdt_domain_hdr *hdr)
 {
 	lockdep_assert_cpus_held();
 
 	INIT_LIST_HEAD(&hdr->list);
-	hdr->id = mpam_resctrl_pick_domain_id(cpu, comp);
+	hdr->id = id;
 	hdr->rid = rid;
 	cpumask_set_cpu(cpu, &hdr->cpu_mask);
 }
@@ -1624,6 +1704,47 @@ static struct mpam_component *find_component(struct mpam_class *class, int cpu)
 	return NULL;
 }
 
+/*
+ * Find the domain id for @cpu from the monitoring components of the L3
+ * resource. Monitor domains are shared by all the monitor events of a
+ * resource, so use the first monitoring component that covers @cpu to pick
+ * the id: the CSU cache component when it exists, so that the monitor
+ * domains stay keyed by the L3 cache id and match the control domains. A
+ * node-shaped memory component that only provides MBMU counters then sits
+ * in the same L3-keyed domain, reporting the node total for every L3 of the
+ * node. Monitor-only platforms only have that memory component and get
+ * node-keyed domains.
+ *
+ * Also fill @mon_comp, if not NULL, with the component that covers @cpu for
+ * each event. A negative return value means no component covers this CPU.
+ */
+static int mpam_resctrl_mon_domain_id(int cpu,
+				      struct mpam_component **mon_comp)
+{
+	struct mpam_resctrl_mon *mon;
+	enum resctrl_event_id eventid;
+	int id = -1;
+
+	lockdep_assert_cpus_held();
+
+	for_each_mpam_resctrl_mon(mon, eventid) {
+		struct mpam_component *comp;
+
+		if (!mon->class)
+			continue;
+
+		comp = find_component(mon->class, cpu);
+		if (mon_comp)
+			mon_comp[eventid] = comp;
+		if (!comp || id >= 0)
+			continue;
+
+		id = mpam_resctrl_pick_domain_id(cpu, comp);
+	}
+
+	return id;
+}
+
 static struct mpam_resctrl_dom *
 mpam_resctrl_alloc_domain(unsigned int cpu, struct mpam_resctrl_res *res)
 {
@@ -1659,7 +1780,9 @@ mpam_resctrl_alloc_domain(unsigned int cpu, struct mpam_resctrl_res *res)
 		dom->ctrl_comp = ctrl_comp;
 
 		ctrl_d = &dom->resctrl_ctrl_dom;
-		mpam_resctrl_domain_hdr_init(cpu, ctrl_comp, r->rid, &ctrl_d->hdr);
+		mpam_resctrl_domain_hdr_init(cpu,
+					     mpam_resctrl_pick_domain_id(cpu, ctrl_comp),
+					     r->rid, &ctrl_d->hdr);
 		ctrl_d->hdr.type = RESCTRL_CTRL_DOMAIN;
 		err = resctrl_online_ctrl_domain(r, ctrl_d);
 		if (err)
@@ -1671,37 +1794,25 @@ mpam_resctrl_alloc_domain(unsigned int cpu, struct mpam_resctrl_res *res)
 	}
 
 	if (r->mon_capable) {
-		struct mpam_component *any_mon_comp = NULL;
-		struct mpam_resctrl_mon *mon;
-		enum resctrl_event_id eventid;
+		int id;
 
 		/*
 		 * Even if the monitor domain is backed by a different
-		 * component, the L3 component IDs need to be used... only
-		 * there may be no ctrl_comp for the L3.
+		 * component, the domain id is derived from the monitoring
+		 * components, so that the id used to allocate the domain and
+		 * the id used to look it up stay the same.
 		 * Search each event's class list for a component with
 		 * overlapping CPUs and set up the dom->mon_comp array.
 		 */
 
-		for_each_mpam_resctrl_mon(mon, eventid) {
-			struct mpam_component *mon_comp;
-
-			if (!mon->class)
-				continue;       // dummy resource
-
-			mon_comp = find_component(mon->class, cpu);
-			dom->mon_comp[eventid] = mon_comp;
-			if (mon_comp)
-				any_mon_comp = mon_comp;
-		}
-		if (!any_mon_comp) {
-			WARN_ON_ONCE(0);
+		id = mpam_resctrl_mon_domain_id(cpu, dom->mon_comp);
+		if (WARN_ON_ONCE(id < 0)) {
 			err = -EFAULT;
 			goto offline_ctrl_domain;
 		}
 
 		mon_d = &dom->resctrl_mon_dom;
-		mpam_resctrl_domain_hdr_init(cpu, any_mon_comp, r->rid, &mon_d->hdr);
+		mpam_resctrl_domain_hdr_init(cpu, id, r->rid, &mon_d->hdr);
 		mon_d->hdr.type = RESCTRL_MON_DOMAIN;
 		err = resctrl_online_mon_domain(r, &mon_d->hdr);
 		if (err)
@@ -1727,28 +1838,26 @@ free_domain:
 }
 
 /*
- * We know all the monitors are associated with the L3, even if there are no
- * controls and therefore no control component. Find the cache-id for the CPU
- * and use that to search for existing resctrl domains.
- * This relies on mpam_resctrl_pick_domain_id() using the L3 cache-id
- * for anything that is not a cache.
+ * Find the monitor domain for @cpu when there is no control component to
+ * search, for example on monitor only platforms. The domain id must be
+ * derived the same way as when the domain was allocated.
  */
 static struct mpam_resctrl_dom *mpam_resctrl_get_mon_domain_from_cpu(int cpu)
 {
-	int cache_id;
 	struct mpam_resctrl_dom *dom;
 	struct mpam_resctrl_res *l3 = &mpam_resctrl_controls[RDT_RESOURCE_L3];
+	int id;
 
 	lockdep_assert_cpus_held();
 
 	if (!l3->class)
 		return NULL;
-	cache_id = get_cpu_cacheinfo_id(cpu, 3);
-	if (cache_id < 0)
+	id = mpam_resctrl_mon_domain_id(cpu, NULL);
+	if (id < 0)
 		return NULL;
 
 	list_for_each_entry_rcu(dom, &l3->resctrl_res.mon_domains, resctrl_mon_dom.hdr.list) {
-		if (dom->resctrl_mon_dom.hdr.id == cache_id)
+		if (dom->resctrl_mon_dom.hdr.id == id)
 			return dom;
 	}
 
