@@ -264,16 +264,12 @@ static void arena_vm_close(struct vm_area_struct *vma)
 
 #define MT_ENTRY ((void *)&arena_map_ops) /* unused. has to be valid pointer */
 
-static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
+static vm_fault_t arena_fault_get_page(struct vm_fault *vmf, struct bpf_arena *arena,
+				      long kaddr, struct page **result)
 {
-	struct bpf_map *map = vmf->vma->vm_file->private_data;
-	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
+	struct bpf_map *map = &arena->map;
 	struct page *page;
-	long kbase, kaddr;
 	int ret;
-
-	kbase = bpf_arena_get_kern_vm_start(arena);
-	kaddr = kbase + (u32)(vmf->address & PAGE_MASK);
 
 	guard(mutex)(&arena->lock);
 	page = vmalloc_to_page((void *)kaddr);
@@ -303,9 +299,36 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 		return VM_FAULT_SIGSEGV;
 	}
 out:
-	page_ref_add(page, 1);
-	vmf->page = page;
+	get_page(page);
+	*result = page;
 	return 0;
+}
+
+static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
+{
+	struct bpf_map *map = vmf->vma->vm_file->private_data;
+	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
+	long kaddr = bpf_arena_get_kern_vm_start(arena) + (u32)(vmf->address & PAGE_MASK);
+	struct page *page;
+	vm_fault_t ret;
+
+	ret = arena_fault_get_page(vmf, arena, kaddr, &page);
+	if (ret)
+		return ret;
+	lock_page(page);
+	mutex_lock(&arena->lock);
+	if (PageHWPoison(page))
+		ret = VM_FAULT_HWPOISON;
+	else if (vmalloc_to_page((void *)kaddr) != page)
+		ret = VM_FAULT_NOPAGE;
+	mutex_unlock(&arena->lock);
+	if (ret) {
+		unlock_page(page);
+		put_page(page);
+		return ret;
+	}
+	vmf->page = page;
+	return VM_FAULT_LOCKED;
 }
 
 static const struct vm_operations_struct arena_vm_ops = {
