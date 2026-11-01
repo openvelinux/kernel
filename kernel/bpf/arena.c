@@ -341,6 +341,8 @@ static unsigned long arena_get_unmapped_area(struct file *filp, unsigned long ad
 	ret = current->mm->get_unmapped_area(filp, addr, len * 2, 0, flags);
 	if (IS_ERR_VALUE(ret))
 		return ret;
+	if (!ret)
+		return -EINVAL;
 	if ((ret >> 32) == ((ret + len - 1) >> 32))
 		return ret;
 	if (WARN_ON_ONCE(arena->user_vm_start))
