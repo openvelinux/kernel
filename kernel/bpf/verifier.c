@@ -11921,6 +11921,11 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 
 	insn_aux->is_iter_next = is_iter_next_kfunc(&meta);
 
+	if ((meta.kfunc_flags & KF_PERFMON) && !env->allow_ptr_leaks) {
+		verbose(env, "%s requires CAP_PERFMON or CAP_SYS_ADMIN\n", func_name);
+		return -EPERM;
+	}
+
 	if (is_kfunc_destructive(&meta) && !capable(CAP_SYS_BOOT)) {
 		verbose(env, "destructive kfunc calls require CAP_SYS_BOOT capability\n");
 		return -EACCES;
@@ -12152,6 +12157,10 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			}
 		} else if (btf_type_is_void(ptr_type)) {
 			/* kfunc returning 'void *' is equivalent to returning scalar */
+			if (!env->allow_ptr_leaks) {
+				verbose(env, "%s requires CAP_PERFMON or CAP_SYS_ADMIN\n", func_name);
+				return -EPERM;
+			}
 			mark_reg_unknown(env, regs, BPF_REG_0);
 		} else if (!__btf_type_is_struct(ptr_type)) {
 			if (!meta.r0_size) {
