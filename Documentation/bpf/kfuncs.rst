@@ -316,6 +316,13 @@ encouraged to make their use-cases known as early as possible, and participate
 in upstream discussions regarding whether to keep, change, deprecate, or remove
 those kfuncs if and when such discussions occur.
 
+2.4.9 KF_PERFMON flag
+---------------------
+
+Calling a kfunc marked KF_PERFMON requires CAP_PERFMON or CAP_SYS_ADMIN.
+The same restriction applies when a kfunc's returned ``void *`` is exposed
+to the program as a scalar.
+
 2.5 Registering the kfuncs
 --------------------------
 
