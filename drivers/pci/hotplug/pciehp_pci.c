@@ -119,4 +119,12 @@ void pciehp_unconfigure_device(struct controller *ctrl, bool presence)
 	}
 
 	pci_unlock_rescan_remove();
+
+		/*
+	 * Clear LBMS so that it does not make the failed link retrain
+	 * workaround retrain a link that is gone to 2.5GT/s, forcing a
+	 * lower link speed on the next hot-add.
+	 */
+	pcie_capability_write_word(ctrl->pcie->port, PCI_EXP_LNKSTA,
+				   PCI_EXP_LNKSTA_LBMS);
 }
